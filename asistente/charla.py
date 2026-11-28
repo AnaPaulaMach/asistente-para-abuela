@@ -567,6 +567,8 @@ class Charla:
         respuestas = []
         for llamada in llamadas:
             args = llamada.args or {}
+            # Queda en el registro (7 días, solo en la Pi): ver-charla.sh lo muestra.
+            print(f"  🔧 {llamada.name} " + ", ".join(f"{k}={v}" for k, v in args.items()), flush=True)
             if llamada.name == "cambiar_volumen":
                 accion = args.get("accion")
                 pasos = int(args.get("pasos") or 1)

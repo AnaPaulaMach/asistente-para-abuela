@@ -11,6 +11,9 @@ ssh "${PI:-pi}" "journalctl -u asistente-charla --since '$DESDE' -o short-iso --
   # Cada línea del registro empieza con la fecha y hora: la guardamos.
   { split($1, f, "T"); hora = substr(f[2], 1, 5); dia = f[1] }
   /conexión cerrada/ { if (quien) print ""; quien = ""; next }
+  /🔧/ {   # lo que Beto hizo (mandar un mensaje, poner la radio...)
+    sub(/.*🔧 ?/, ""); if (quien) print ""; print "       [" $0 "]"; quien = ""; next
+  }
   /👵|🤖/ {
     q = /👵/ ? "Ella" : "Beto"
     sub(/.*(👵|🤖) ?/, "")
