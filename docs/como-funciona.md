@@ -51,7 +51,7 @@ Para ver qué pasa: `journalctl -u asistente-charla -f`
 | `clima.py` | El pronóstico de Open-Meteo (herramienta de Gemini) |
 | `volumen.py` | Niveles del 1 al 10, guardados; la ruedita y Gemini usan lo mismo |
 | `leds.py` / `luces.py` | Las luces corren aparte, como root; la charla les manda el estado por UDP local |
-| `telegram_bot.py` | Mandar texto y notas de voz con el bot |
+| `telegram_bot.py` | Mandar texto y notas de voz con el bot; reintenta los cortes de conexión y guarda lo que no sale en `pendientes/` hasta que vuelva internet |
 | `frases.py` | Graba con Gemini las frases fijas, que después funcionan sin internet |
 | `agregar-wifi.sh` | Suma otra red WiFi sin borrar las que ya conoce |
 

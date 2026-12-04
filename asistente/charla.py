@@ -583,13 +583,15 @@ class Charla:
                 try:
                     resultado = await asyncio.to_thread(clima.consultar)
                 except Exception as e:  # sin internet, etc.: que lo diga, no que invente
-                    resultado = {"error": f"no pude consultar el clima ({e})"}
+                    print(f"(clima: {e})", flush=True)
+                    resultado = {"error": "ahora no puedo fijarme el clima"}
             elif llamada.name == "pedir_llamada":
                 try:
                     resultado = await asyncio.to_thread(
                         llamar.pedir, args.get("persona") or "", args.get("motivo") or "")
                 except Exception as e:  # sin internet: que no prometa que avisó
-                    resultado = {"error": f"no pude avisar ({e})"}
+                    print(f"(llamada: {getattr(e, 'detalle', e)})", flush=True)
+                    resultado = {"error": "no pude avisar; que pruebe con el teléfono"}
             elif llamada.name == "recordar":
                 resultado = memoria.recordar(args.get("nota") or "")
             elif llamada.name == "olvidar":
@@ -612,7 +614,8 @@ class Charla:
                     resultado = await asyncio.to_thread(
                         mensajeria.mandar, args.get("persona") or "", args.get("texto") or "")
                 except Exception as e:
-                    resultado = {"error": f"no pude mandarlo ({e})"}
+                    print(f"(mensaje: {getattr(e, 'detalle', e)})", flush=True)
+                    resultado = {"error": "no pude mandarlo"}
             elif llamada.name == "poner_radio":
                 elegida = radios.buscar(args.get("emisora") or "")
                 if elegida:
@@ -629,7 +632,8 @@ class Charla:
                     resultado = await asyncio.to_thread(
                         noticias.buscar, args.get("tema") or "", bool(args.get("incluir_delicadas")))
                 except Exception as e:
-                    resultado = {"error": f"no pude traer las noticias ({e})"}
+                    print(f"(noticias: {e})", flush=True)
+                    resultado = {"error": "ahora no puedo traer las noticias"}
             else:
                 resultado = {"error": f"no conozco la función {llamada.name}"}
             respuestas.append(types.FunctionResponse(id=llamada.id, name=llamada.name,

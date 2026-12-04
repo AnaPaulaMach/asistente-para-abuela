@@ -15,6 +15,7 @@ import hashlib
 import json
 import tempfile
 import time
+import wave
 from pathlib import Path
 
 import alerta
@@ -31,6 +32,10 @@ RECIENTES = telegram_bot.CONFIG / "mensajes-recientes.json"
 LARGO_MAX = 600                                   # caracteres: un mensaje más largo se corta
 VIEJO = 10                                        # minutos: un mensaje más viejo no se dice
 ESPERA_RESPUESTA = 15                             # segundos para tocar el botón y contestar
+PAUSA_RESPUESTA = 6                               # segundos callada que dan su respuesta por terminada
+ESPERA_AGREGAR = 6                                # después de "¿terminaste?", para tocar y seguir
+PARTES_MAX = 4                                    # veces que puede agregar algo a una respuesta
+REINTENTOS_ENTREGA = 3                            # veces que se prueba decirle un mensaje
 
 
 def _ella():
@@ -65,13 +70,22 @@ def mandar(persona, texto):
         return {"error": "no hay nada para mandar"}
     elegida = _buscar(persona, personas.cargar())
     if elegida and elegida.get("telegram"):
-        telegram_bot.mandar_texto(elegida["telegram"], f"💬 {_ella()} dice: {texto}")
-        return {"ok": True, "mandado_a": _nombre(elegida)}
+        salio = telegram_bot.mandar_o_guardar(elegida["telegram"], f"💬 {_ella()} dice: {texto}", de_ella=True)
+        return _resultado(salio, {"ok": True, "mandado_a": _nombre(elegida)})
     para = _nombre(elegida) if elegida else persona.strip()
-    telegram_bot.mandar_texto(telegram_bot.chat_familia(),
-                              f"💬 {_ella()} le manda a {para or 'la familia'}: {texto}"
-                              + (f"\n({para} no tiene Telegram con el asistente: ¿se lo pasás?)" if para else ""))
-    return {"ok": True, "mandado_a": "la familia", "nota": f"{para} no tiene Telegram: se lo mandé a la familia" if para else ""}
+    salio = telegram_bot.mandar_o_guardar(
+        telegram_bot.chat_familia(), f"💬 {_ella()} le manda a {para or 'la familia'}: {texto}"
+        + (f"\n({para} no tiene Telegram con el asistente: ¿se lo pasás?)" if para else ""), de_ella=True)
+    return _resultado(salio, {"ok": True, "mandado_a": "la familia",
+                              "nota": f"{para} no tiene Telegram: se lo mandé a la familia" if para else ""})
+
+
+def _resultado(salio, resultado):
+    """Si no salió, quedó guardado: que Gemini se lo diga con calma, sin errores."""
+    if not salio:
+        resultado["nota"] = ("ahora no hay internet: quedó guardado y sale solo apenas vuelva. "
+                             "Decíselo con calma, sin hablar de errores")
+    return resultado
 
 
 class Mensajes:
@@ -86,6 +100,7 @@ class Mensajes:
         self._cancelado = False
         self._toque_antes = False     # tocó mientras le leía el mensaje: quiere contestar
         self._entrega = None          # la tarea del mensaje en curso (cancelable)
+        self._fin_grabacion = None    # mientras graba su respuesta: un toque la termina
         self.cola = asyncio.Queue()
         self._desconocidos = {}       # chat -> cuándo se avisó (un aviso por hora)
 
@@ -99,8 +114,11 @@ class Mensajes:
                     await asyncio.to_thread(self.vigilante.conexion, True)
                 for m in nuevos:
                     await self._recibido(m)
+                # Hay conexión: sale lo que había quedado guardado.
+                if await asyncio.to_thread(telegram_bot.reenviar_pendientes) and not self.ocupado():
+                    await alerta.decir("pendiente_mandado")
             except Exception as e:  # sin internet, etc.: reintenta en un rato
-                print(f"(mensajes: {e})", flush=True)
+                print(f"(mensajes: {getattr(e, 'detalle', e)})", flush=True)
                 if self.vigilante:
                     self.vigilante.conexion(False)
                 await asyncio.sleep(20)
@@ -115,12 +133,12 @@ class Mensajes:
         nombre = _nombre(persona)
         if time.time() - m.get("date", time.time()) > VIEJO * 60:
             # Llegó mientras el aparato estaba apagado o sin internet: no lo dice de golpe.
-            await asyncio.to_thread(telegram_bot.mandar_texto, chat["id"],
+            await asyncio.to_thread(telegram_bot.mandar_o_guardar, chat["id"],
                                     f"Recién lo veo (el aparato estuvo sin conexión). Si todavía querés, mandámelo de nuevo.")
             return
         if m.get("text", "").startswith("/"):
             # /start: lo manda Telegram la primera vez que alguien abre el bot.
-            await asyncio.to_thread(telegram_bot.mandar_texto, chat["id"],
+            await asyncio.to_thread(telegram_bot.mandar_o_guardar, chat["id"],
                                     f"Hola, {nombre}: lo que me mandes (texto o audio) se lo digo a {_ella()}.")
             return
         audio = m.get("voice") or m.get("audio")
@@ -129,7 +147,7 @@ class Mensajes:
         elif m.get("text"):
             self.cola.put_nowait({"chat": chat["id"], "de": nombre, "texto": m["text"][:LARGO_MAX]})
         else:
-            await asyncio.to_thread(telegram_bot.mandar_texto, chat["id"],
+            await asyncio.to_thread(telegram_bot.mandar_o_guardar, chat["id"],
                                     "Solo puedo pasarle textos y audios.")
         print(f"✉️  Mensaje de {nombre}", flush=True)
 
@@ -190,18 +208,31 @@ class Mensajes:
         except asyncio.CancelledError:
             print("  (mensaje cortado por una emergencia)", flush=True)
         except Exception as e:
-            print(f"(no pude decir el mensaje de {m['de']}: {e})", flush=True)
-            try:
-                await asyncio.to_thread(telegram_bot.mandar_texto, m["chat"],
-                                        f"✗ No pude decírselo a {_ella()} ({e}). Probá de nuevo en un rato.")
-            except RuntimeError:
-                pass
+            print(f"(no pude decir el mensaje de {m['de']}: {getattr(e, 'detalle', e)})", flush=True)
+            m["intentos"] = m.get("intentos", 1) + 1
+            if m["intentos"] <= REINTENTOS_ENTREGA:
+                # Casi siempre es un corte de internet de un momento: se vuelve a probar.
+                if m["intentos"] == 2:
+                    self._avisar(m["chat"], f"Se cortó internet un momento y todavía no se lo pude "
+                                            f"decir a {_ella()}. Lo vuelvo a intentar en un minuto.")
+                tareas.lanzar(self._reencolar(m, 60), "reintentar mensaje")
+            else:
+                self._avisar(m["chat"], f"No pude decírselo a {_ella()}: el aparato no tiene buena "
+                                        "conexión. Probá mandarlo de nuevo más tarde.")
         finally:
             self.entregando, self._entrega = False, None
             if pausada and not self._cancelado:
                 self.radio.tocar(pausada)
             elif not self._cancelado:
                 luz("esperando")
+
+    async def _reencolar(self, m, segundos):
+        await asyncio.sleep(segundos)
+        self.cola.put_nowait(m)
+
+    def _avisar(self, chat, texto):
+        """Un aviso a quien mandó el mensaje, de fondo y sin perderse."""
+        tareas.lanzar(asyncio.to_thread(telegram_bot.mandar_o_guardar, chat, texto), "aviso")
 
     async def _entregar_y_ofrecer(self, m):
         await self._entregar(m)
@@ -219,6 +250,9 @@ class Mensajes:
         if toque == "larga":
             self.cancelar()   # la emergencia no espera: se corta el mensaje ya
             return False
+        if self._fin_grabacion is not None:
+            self._fin_grabacion.set()   # grabando su respuesta: el toque es "ya está"
+            return True
         if self.esperando_toque and self._toque:
             self._toque.set()
         else:
@@ -252,20 +286,58 @@ class Mensajes:
             self._toque, self._toque_antes = None, False
         if self._cancelado:
             return
-        luz("escuchando")
-        print("  🎤 grabando la respuesta…", flush=True)
         with tempfile.TemporaryDirectory() as tmp:
             wav, ogg = Path(tmp) / "respuesta.wav", Path(tmp) / "respuesta.ogg"
-            if not await alerta.grabar_hasta_silencio(wav):
+            if not await self._grabar_respuesta(Path(tmp), wav):
                 print("  (no la escuché hablar)", flush=True)
                 await alerta.decir("respuesta_sin_voz")
                 return
             await asyncio.to_thread(alerta.normalizar, wav)
             await alerta._correr("opusenc", "--quiet", str(wav), str(ogg))
             luz("pensando")
-            await asyncio.to_thread(telegram_bot.mandar_voz, m["chat"], ogg, f"🎤 Respuesta de {_ella()}")
-        await alerta.decir("respuesta_mandada")
-        print(f"🎤 {_ella()} le contestó a {m['de']}", flush=True)
+            salio = await asyncio.to_thread(telegram_bot.mandar_o_guardar, m["chat"],
+                                            f"🎤 Respuesta de {_ella()}", ogg, True)
+        await alerta.decir("respuesta_mandada" if salio else "respuesta_pendiente")
+        print(f"🎤 {_ella()} le contestó a {m['de']}" + ("" if salio else " (guardada: sin conexión)"), flush=True)
+
+    async def _grabar_respuesta(self, carpeta, wav):
+        """Graba su respuesta. Ella hace pausas largas: se corta recién con
+        PAUSA_RESPUESTA segundos callada (o con un toque), y antes de mandar le
+        pregunta "¿Terminaste?": si toca, graba otra parte y la suma al final."""
+        partes = []
+        for n in range(PARTES_MAX):
+            parte = carpeta / f"parte{n}.wav"
+            self._fin_grabacion = asyncio.Event()
+            luz("escuchando")
+            print("  🎤 grabando la respuesta…", flush=True)
+            try:
+                hablo = await alerta.grabar_hasta_silencio(parte, silencio=PAUSA_RESPUESTA,
+                                                           terminar=self._fin_grabacion)
+            finally:
+                self._fin_grabacion = None
+            if hablo:
+                partes.append(parte)
+            if not partes or self._cancelado or n == PARTES_MAX - 1:
+                break
+            luz("mensaje")
+            self._toque, self.esperando_toque = asyncio.Event(), True
+            await alerta.decir("agregar_algo")
+            try:
+                await asyncio.wait_for(self._toque.wait(), timeout=ESPERA_AGREGAR)
+            except asyncio.TimeoutError:
+                break   # no tocó: terminó
+            finally:
+                self._toque, self.esperando_toque = None, False
+            await alerta.decir("te_escucho")
+        if not partes:
+            return False
+        with wave.open(str(wav), "wb") as salida:   # las partes, una atrás de la otra
+            for i, parte in enumerate(partes):
+                with wave.open(str(parte)) as entrada:
+                    if i == 0:
+                        salida.setparams(entrada.getparams())
+                    salida.writeframes(entrada.readframes(entrada.getnframes()))
+        return True
 
     async def _entregar(self, m):
         # Lo lento (que Gemini prepare la voz del mensaje, o bajar el audio) arranca
@@ -330,9 +402,4 @@ class Mensajes:
 
     def _confirmar(self, chat, texto):
         """Manda la confirmación de fondo: que no haga esperar a la pregunta."""
-        async def mandar():
-            try:
-                await asyncio.to_thread(telegram_bot.mandar_texto, chat, texto)
-            except RuntimeError as e:
-                print(f"(no pude confirmar: {e})", flush=True)
-        tareas.lanzar(mandar(), "confirmación")
+        tareas.lanzar(asyncio.to_thread(telegram_bot.mandar_o_guardar, chat, texto), "confirmación")

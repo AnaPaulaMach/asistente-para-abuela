@@ -251,7 +251,7 @@ class Recordatorios:
             print("   ✗ No confirmó: aviso a la familia.", flush=True)
             try:
                 await asyncio.to_thread(
-                    telegram_bot.mandar_texto, telegram_bot.chat_familia(),
+                    telegram_bot.mandar_o_guardar, telegram_bot.chat_familia(),
                     f"⏰ Tu abuela no confirmó el recordatorio de las {hora}: «{texto}»")
             except RuntimeError as e:
                 print(f"   ✗ {e}", flush=True)

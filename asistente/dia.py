@@ -121,7 +121,7 @@ class Dia:
         nombre = ella.get("apodo") or ella.get("nombre") or "Tu abuela"
         telefono = f" Su teléfono: {ella['telefono']}." if ella.get("telefono") else ""
         print("☀️  Chequeo: no hubo señales esta mañana, aviso a la familia", flush=True)
-        telegram_bot.mandar_texto(
+        telegram_bot.mandar_o_guardar(
             telegram_bot.chat_familia(),
             f"☀️ {nombre} todavía no habló con el asistente hoy ({time.strftime('%H:%M')}): "
             f"no tocó el botón ni el volumen desde la mañana. ¿La llamás?{telefono}")

@@ -62,8 +62,12 @@ def pedir(persona="", motivo=""):
         texto += f"\nSu teléfono: {ella['telefono']}"
     texto += "\nO respondé acá (texto o audio) y se lo digo."
 
-    telegram_bot.mandar_texto(destino, texto)
+    salio = telegram_bot.mandar_o_guardar(destino, texto, de_ella=True)
     _ultimo[clave] = time.monotonic()
+    if not salio:
+        return {"ok": True, "avisado": quien, "nota": (
+            "ahora no hay internet: el aviso quedó guardado y sale solo apenas vuelva. Decíselo "
+            "con calma, sin hablar de errores, y que si es urgente llame por teléfono")}
     if quien == "la familia" and nombre:
         return {"ok": True, "avisado": "la familia", "nota": f"{nombre} no tiene Telegram: le avisé a la familia para que la llame"}
     return {"ok": True, "avisado": quien}

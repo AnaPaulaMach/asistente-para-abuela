@@ -12,6 +12,7 @@ Las frases están grabadas en ~/asistente/frases/ (frases.py), así funcionan au
 Gemini no responda.
 """
 import asyncio
+import collections
 import tempfile
 import time
 import wave
@@ -73,26 +74,33 @@ def normalizar(wav, ganancia_max=20):
     print(f"   (volumen x{ganancia:.1f})", flush=True)
 
 
-async def grabar_hasta_silencio(wav, esperar=10, silencio=3, maximo=60, umbral=120):
+async def grabar_hasta_silencio(wav, esperar=10, silencio=3, maximo=60, umbral=116, terminar=None):
     """Graba al micrófono hasta que la persona se calla, sin Gemini (sin tokens).
 
     Mide el volumen cada 0,1 s (sin la "continua"): si en `esperar` segundos no
     empezó a hablar, no graba nada y devuelve False; si habló, corta después de
-    `silencio` segundos callada, o a los `maximo`. Medido en el aparato: en
+    `silencio` segundos callada, a los `maximo`, o cuando se activa `terminar`
+    (un asyncio.Event: el toque de "ya está"). Medido en el aparato: en
     silencio da ~80 y una voz normal ~1100; `umbral` es el mismo que usa la
-    charla (350 con la señal x3), así entra también la voz bajita.
+    charla (580 con la señal x5), así entra también la voz bajita. Como en la
+    charla, la voz tiene que oírse por encima del ruido de fondo (la tele).
     """
     tasa, bloque = 16000, 3200   # 100 ms de audio mono de 16 bits
     mic = await asyncio.create_subprocess_exec(
         "arecord", "-q", "-D", PLACA, "-t", "raw", "-f", "S16_LE", "-r", str(tasa), "-c", "1",
         stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL, start_new_session=True)
     audio, ultimos, hablo, callado = bytearray(), [], False, 0
+    ruido = collections.deque(maxlen=30)   # volumen de los últimos 3 s: el más bajo es el fondo
     try:
         await mic.stdout.readexactly(tasa * 2 * 15 // 100)   # el salto del conversor al arrancar
         for n in range(maximo * 10):
             datos = await mic.stdout.readexactly(bloque)
-            fuerte = float(np.frombuffer(datos, dtype=np.int16).astype(np.float32).std()) > umbral
+            nivel = float(np.frombuffer(datos, dtype=np.int16).astype(np.float32).std())
+            ruido.append(nivel)
+            fuerte = nivel > max(umbral, 1.8 * min(ruido))
             audio += datos
+            if hablo and terminar is not None and terminar.is_set():
+                break
             if not hablo:
                 ultimos = (ultimos + [fuerte])[-5:]
                 hablo = sum(ultimos) >= 3           # 3 de los últimos 5 bloques con voz
