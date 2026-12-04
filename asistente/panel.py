@@ -8,6 +8,7 @@
     ~/asistente/venv/bin/python ~/asistente/panel.py reiniciar
     ~/asistente/venv/bin/python ~/asistente/panel.py probar-luces
     ~/asistente/venv/bin/python ~/asistente/panel.py radio-apagar
+    ~/asistente/venv/bin/python ~/asistente/panel.py invitar      (Beto la invita a charlar ahora)
 
 Siempre contesta UNA línea en JSON (un formato de texto que otro programa lee
 fácil). Los textos van por la entrada estándar y no como argumentos: así un
@@ -177,6 +178,9 @@ def main():
             r = {"reiniciado": True}
         elif orden == "probar-luces":
             r = probar_luces()
+        elif orden == "invitar":
+            socket.socket(socket.AF_INET, socket.SOCK_DGRAM).sendto(b"invitar", CONTROL)
+            r = {"invitacion": "pedida"}
         elif orden == "radio-apagar":
             socket.socket(socket.AF_INET, socket.SOCK_DGRAM).sendto(b"radio apagar", CONTROL)
             r = {"radio": "apagada"}

@@ -1,24 +1,26 @@
-"""El "buen día" y el chequeo de que está bien.
+"""El "buen día", la invitación de la tarde y el chequeo de que está bien.
 
-- BUEN_DIA (hora en ajustes.env, por defecto 09:00): el asistente la saluda con
-  el clima del día (sin asustar con tormentas), quién cumple años y cuántos
-  recordatorios tiene, y la invita a charlar.
-- CHEQUEO (por defecto 11:00): si desde la mañana no tocó el botón ni giró la
-  ruedita, le avisa a la familia por Telegram. Un aviso por día como mucho.
-  No le pide nada a ella: es una red de seguridad tranquila.
+- BUEN_DIA (hora en ajustes.env, por defecto 09:00): Beto la saluda con el
+  clima del día (sin asustar con tormentas), quién cumple años y cuántos
+  recordatorios tiene, y le pregunta algo fácil. Lo dice en una charla de
+  Gemini, así ella puede contestarle hablando, sin tocar el botón.
+- INVITACION (por defecto 17:00): una vez por día, si no charlaron en las
+  últimas horas, Beto la invita a charlar con una sola pregunta. Si no
+  contesta, no insiste. Con la radio sonando no interrumpe.
+- CHEQUEO (por defecto 12:30): si desde la mañana no tocó el botón, no giró la
+  ruedita ni le contestó a Beto, le avisa a la familia por Telegram. Un aviso
+  por día como mucho. No le pide nada a ella: es una red de seguridad.
 """
 import asyncio
 import time
 
 import clima
-import frases
 import personas
 import recordatorios
-import tareas
 import telegram_bot
-from luces import luz
 
-DESDE = 6   # la "mañana" empieza a esta hora: lo de la noche anterior no cuenta
+DESDE = 6               # la "mañana" empieza a esta hora: lo de la noche anterior no cuenta
+SIN_CHARLAR = 3 * 3600  # la invitación no va si charlaron en las últimas 3 horas
 
 
 def _ajuste(clave, defecto):
@@ -39,21 +41,15 @@ def _clima_tranquilo():
 
 
 class Dia:
-    def __init__(self, cliente, ocupado, radio):
-        self.cliente = cliente
+    def __init__(self, ocupado, radio, iniciar):
         self.ocupado = ocupado
         self.radio = radio
-        self.ultima_senal = 0.0      # la última vez que tocó el botón o giró la ruedita
-        self._hecho = {}             # "saludo"/"chequeo" -> fecha en que se hizo
-        self.saludando = False       # está usando la placa de audio
-        self._saludo = None          # la tarea del saludo (la emergencia la corta)
-
-    def cancelar(self):
-        if self._saludo and not self._saludo.done():
-            self._saludo.cancel()
+        self.iniciar = iniciar       # pone en la cola una charla que empieza Beto
+        self.ultima_senal = 0.0      # la última vez que tocó, giró la ruedita o le habló
+        self._hecho = {}             # "saludo"/"invitacion"/"chequeo" -> fecha en que se hizo
 
     def senal(self):
-        """charla.py la llama con cada toque y con cada giro de la ruedita."""
+        """charla.py la llama con cada toque, cada giro de la ruedita y cuando ella habla."""
         self.ultima_senal = time.time()
 
     def _toca(self, que, hora):
@@ -70,50 +66,39 @@ class Dia:
     async def bucle(self):
         while True:
             try:
-                if self._toca("saludo", _ajuste("BUEN_DIA", "09:00")):
-                    while self.ocupado():
-                        await asyncio.sleep(5)
-                    self._hecho["saludo"] = time.strftime("%d/%m")
-                    self.saludando = True
-                    try:
-                        self._saludo = tareas.lanzar(self.saludar(), "buen día")
-                        await self._saludo
-                    except asyncio.CancelledError:
-                        print("☀️  (saludo cortado)", flush=True)
-                    finally:
-                        self.saludando, self._saludo = False, None
-                if self._toca("chequeo", _ajuste("CHEQUEO", "11:00")):
-                    self._hecho["chequeo"] = time.strftime("%d/%m")
-                    await asyncio.to_thread(self.chequear)
+                for que, hora, accion in (("saludo", _ajuste("BUEN_DIA", "09:00"), self.saludar),
+                                          ("invitacion", _ajuste("INVITACION", "17:00"), self.invitar),
+                                          ("chequeo", _ajuste("CHEQUEO", "12:30"), self.chequear)):
+                    if self._toca(que, hora) and not self.ocupado():
+                        self._hecho[que] = time.strftime("%d/%m")
+                        await accion()
             except Exception as e:
                 print(f"(día: {e})", flush=True)
             await asyncio.sleep(20)
 
     async def saludar(self):
-        ella = personas.cargar().get("ella", {})
-        nombre = ella.get("apodo") or ella.get("nombre") or ""
-        partes = [f"Buen día, {nombre}." if nombre else "Buen día."]
-        partes.append(await asyncio.to_thread(_clima_tranquilo))
+        datos = [await asyncio.to_thread(_clima_tranquilo)]
         cumplen = personas.cumplen_hoy()
         if cumplen:
-            partes.append(f"Hoy cumple años {' y '.join(cumplen)}.")
+            datos.append(f"Hoy cumple años {' y '.join(cumplen)}.")
         cuantos = len(recordatorios.leer())
         if cuantos:
-            partes.append("Hoy tenés un recordatorio." if cuantos == 1 else f"Hoy tenés {cuantos} recordatorios.")
-        partes.append("Si querés charlar, tocá el botón.")
-        texto = " ".join(p for p in partes if p)
-        pausada = self.radio.parar() if self.radio and self.radio.sonando() else None
-        print(f"☀️  {texto}", flush=True)
-        luz("hablando")
-        try:
-            await frases.decir_en_vivo(self.cliente, texto)
-        finally:
-            if pausada:
-                self.radio.tocar(pausada)
-            else:
-                luz("esperando")
+            datos.append("Hoy tiene un recordatorio." if cuantos == 1 else f"Hoy tiene {cuantos} recordatorios.")
+        self.iniciar(
+            "(Es la mañana y todavía no hablaron. Saludala vos con el buen día, cortito y "
+            "cálido, contale esto en tus palabras: " + " ".join(d for d in datos if d) +
+            " Terminá con una sola pregunta fácil, por ejemplo cómo durmió o cómo amaneció.)")
 
-    def chequear(self):
+    async def invitar(self, forzar=False):
+        """forzar: para probarla desde el panel, aunque hayan charlado hace poco."""
+        if not forzar and time.time() - self.ultima_senal < SIN_CHARLAR:
+            return   # ya charlaron hace poco
+        self.iniciar(
+            "(Es la tarde y hace rato que no charlan. Invitala vos a charlar con una sola "
+            "pregunta corta y cálida sobre algo que le guste: contarle algo de un santo, "
+            "una receta, un recuerdo. Si no contesta, no insistas.)")
+
+    async def chequear(self):
         manana = time.mktime(time.localtime()[:3] + (DESDE, 0, 0, 0, 0, -1))
         if self.ultima_senal >= manana:
             return
@@ -121,7 +106,8 @@ class Dia:
         nombre = ella.get("apodo") or ella.get("nombre") or "Tu abuela"
         telefono = f" Su teléfono: {ella['telefono']}." if ella.get("telefono") else ""
         print("☀️  Chequeo: no hubo señales esta mañana, aviso a la familia", flush=True)
-        telegram_bot.mandar_o_guardar(
-            telegram_bot.chat_familia(),
+        await asyncio.to_thread(
+            telegram_bot.mandar_o_guardar, telegram_bot.chat_familia(),
             f"☀️ {nombre} todavía no habló con el asistente hoy ({time.strftime('%H:%M')}): "
-            f"no tocó el botón ni el volumen desde la mañana. ¿La llamás?{telefono}")
+            f"no tocó el botón, no giró el volumen ni le contestó hablando desde la mañana. "
+            f"¿La llamás?{telefono}")

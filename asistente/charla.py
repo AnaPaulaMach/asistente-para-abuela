@@ -66,6 +66,7 @@ INACTIVIDAD = 120                  # segundos sin que nadie hable antes de cerra
 ESPERA_TOQUE = 15                  # después de un toque, cuánto espera que empiece a hablar
 FIN_SILENCIO = 5                   # silencio (según la Pi) que da su turno por terminado
 CONEXION_MAX = 10                  # segundos máximos para conectarse con Gemini
+INICIATIVA_MAX = 45                # si Beto habló primero y ella no contestó, se cierra a los 45 s
 
 # Las instrucciones para Gemini están en archivos de texto, no en el código:
 # - prompt/base.md: cómo habla el asistente y qué puede hacer (sin datos personales).
@@ -358,6 +359,8 @@ class Charla:
         self.oyo_algo = False    # Gemini transcribió algo de lo que dijo ella
         self.hablo_ella = False  # en esta escucha ya empezó a hablar
         self.pidio_ella = False  # esta escucha la abrió un toque (no la automática)
+        self.respondio = False   # en esta charla ella habló alguna vez
+        self.al_hablar = None    # se llama cuando ella empieza a hablar (señal de que está bien)
         self.ultima_respuesta = 0.0  # cuándo llegó algo de Gemini (voz o herramienta)
         self.ultima_actividad = time.monotonic()  # cuándo habló alguien por última vez
         self._candado = asyncio.Lock()            # abrir el micrófono, de a uno
@@ -431,7 +434,9 @@ class Charla:
                 # sube y baja), o que Gemini ya haya transcripto algo.
                 ultimos = (ultimos + [fuerte])[-5:]
                 if sum(ultimos) >= 3 or self.oyo_algo:
-                    hablo = self.hablo_ella = True
+                    hablo = self.hablo_ella = self.respondio = True
+                    if self.al_hablar:
+                        self.al_hablar()
                     self.automatico = False  # desde acá es una escucha normal
                     self.ultima_actividad = time.monotonic()
                     print("  (te escucho)", flush=True)
@@ -735,8 +740,7 @@ async def main():
         se libere (los recordatorios, los mensajes, el buen día) con la misma regla."""
         return (atender.charla is not None or alerta.activa
                 or (mensajes is not None and mensajes.entregando)
-                or (recordatorios is not None and recordatorios.confirmacion is not None)
-                or (dia is not None and dia.saludando))
+                or (recordatorios is not None and recordatorios.confirmacion is not None))
 
     # Mientras suena algo no pita: lo apagaría (un solo reloj).
     volumen.ocupado = lambda: radio.sonando() or placa_ocupada()
@@ -755,6 +759,8 @@ async def main():
             elif palabras == ["radio", "apagar"]:
                 radio.parar()
                 luz("esperando")
+            elif palabras == ["invitar"] and dia is not None:   # probar la invitación de la tarde
+                tareas.lanzar(dia.invitar(forzar=True), "invitación")
 
     await loop.create_datagram_endpoint(Control, local_addr=("127.0.0.1", 47475))
 
@@ -769,7 +775,11 @@ async def main():
     tareas.lanzar(vigilante.vigilar(), "vigilante")
     mensajes = mensajeria.Mensajes(cliente, radio=radio, vigilante=vigilante, ocupado=placa_ocupada)
     tareas.lanzar(mensajes.escuchar(), "mensajes")
-    dia = Dia(cliente, radio=radio, ocupado=placa_ocupada)   # buen día y chequeo de la mañana
+    # Buen día, invitación de la tarde y chequeo. Beto empieza a hablar poniendo
+    # en la cola de toques ("iniciativa", lo que tiene que decir): así es una
+    # charla como cualquier otra y ella puede contestar sin tocar el botón.
+    dia = Dia(ocupado=placa_ocupada, radio=radio,
+              iniciar=lambda texto: toques.put_nowait(("iniciativa", texto)))
     atender.dia = dia
     tareas.lanzar(dia.bucle(), "día")
     tareas.lanzar(vigilar_radio(radio), "radio")
@@ -795,26 +805,37 @@ async def atender(cliente, toques, volumen, radio, recordatorios, mensajes):
     """El ciclo de toques: charla, emergencia y confirmación de recordatorios."""
     while True:
         toque = await toques.get()
-        atender.dia.senal()  # tocó el botón: está bien
-        if mensajes.atender_toque(toque):
-            continue  # el toque era para contestar el mensaje que le llegó
-        if toque == "larga":
-            atender.dia.cancelar()     # la emergencia corta el saludo (y atender_toque, el mensaje)
-        while mensajes.entregando or atender.dia.saludando:  # que termine (son segundos)
-            await asyncio.sleep(0.2)
-        if radio.sonando():
-            radio.parar()  # cualquier toque apaga la radio (y sigue: hablar o emergencia)
-        if toque == "larga":
-            await alerta.emergencia(toques)
-            continue
-        if recordatorios.confirmar():
-            continue  # el toque era para decir "listo" a un recordatorio
+        # Beto toma la iniciativa (buen día, invitación): no es un toque de ella.
+        iniciativa = toque[1] if isinstance(toque, tuple) else None
+        if iniciativa:
+            while mensajes.entregando or recordatorios.confirmacion is not None:
+                await asyncio.sleep(1)
+            if radio.sonando() or alerta.activa:
+                print("(Beto no interrumpe: está sonando la radio)", flush=True)
+                continue
+        else:
+            atender.dia.senal()  # tocó el botón: está bien
+            if mensajes.atender_toque(toque):
+                continue  # el toque era para contestar el mensaje que le llegó
+            while mensajes.entregando:  # que termine (son segundos)
+                await asyncio.sleep(0.2)
+            if radio.sonando():
+                radio.parar()  # cualquier toque apaga la radio (y sigue: hablar o emergencia)
+            if toque == "larga":
+                await alerta.emergencia(toques)
+                continue
+            if recordatorios.confirmar():
+                continue  # el toque era para decir "listo" a un recordatorio
         charla = Charla(None, volumen)
+        charla.al_hablar = atender.dia.senal   # contestarle hablando también es señal
         charla.radio = radio
         atender.charla = charla  # para volumen.ocupado y los recordatorios
         receptor = None
         emergencia = False
-        await charla.escuchar()  # el micrófono arranca ya, antes de conectar
+        if iniciativa:
+            luz("pensando")
+        else:
+            await charla.escuchar()  # el micrófono arranca ya, antes de conectar
         try:
             # AsyncExitStack: como un "async with", pero nos deja ponerle un
             # límite de tiempo a la conexión (si no, podría quedar colgada).
@@ -824,7 +845,14 @@ async def atender(cliente, toques, volumen, radio, recordatorios, mensajes):
                         cliente.aio.live.connect(model=MODELO, config=configuracion())),
                     timeout=CONEXION_MAX)
                 charla.sesion = sesion
-                charla.empezar_envio()
+                if iniciativa:
+                    # Gemini habla primero; al terminar, queda escuchando solo (10 s si
+                    # le preguntó algo), como después de cualquier respuesta.
+                    print(f"☀️  Beto toma la iniciativa: {iniciativa}", flush=True)
+                    await sesion.send_client_content(turns=types.Content(
+                        role="user", parts=[types.Part(text=iniciativa)]), turn_complete=True)
+                else:
+                    charla.empezar_envio()
                 receptor = tareas.lanzar(charla.recibir(), "receptor")
                 while not receptor.done():
                     espera = asyncio.ensure_future(toques.get())
@@ -842,6 +870,9 @@ async def atender(cliente, toques, volumen, radio, recordatorios, mensajes):
                             continue
                         if radio.sonando():
                             break   # puso la radio: la charla termina (un toque abre otra)
+                        if iniciativa and not charla.respondio and \
+                                time.monotonic() - charla.inicio > INICIATIVA_MAX:
+                            break   # no contestó: no se insiste
                         if quieto > 20:
                             luz("esperando")  # por si quedó "pensando" y Gemini no contestó
                         if quieto < INACTIVIDAD:
@@ -876,12 +907,13 @@ async def atender(cliente, toques, volumen, radio, recordatorios, mensajes):
             luz("radio" if radio.sonando() else "esperando")
         except Exception as e:
             # Sin internet, sin saldo, o tardó demasiado: naranja y que lo diga.
-            luz("error")
+            luz("esperando" if iniciativa else "error")
             motivo = "tardó más de {} s en conectar".format(CONEXION_MAX) \
                 if isinstance(e, asyncio.TimeoutError) else e
             print(f"⚠️  Error con Gemini: {motivo}", flush=True)
             await charla.callar()
-            await alerta.decir("no_conecta")
+            if not iniciativa:   # si lo empezó Beto, mejor no decir nada
+                await alerta.decir("no_conecta")
         finally:
             # Se ejecuta siempre, también con Ctrl+C: cerramos el receptor y
             # esperamos que termine, así no queda una tarea "huérfana" con error.
