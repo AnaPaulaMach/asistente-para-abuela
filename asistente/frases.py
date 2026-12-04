@@ -37,7 +37,6 @@ FRASES = {
     "no_conecta": "No me puedo conectar ahora. Probá de nuevo en un ratito.",
     "pregunta_responder": "¿Querés contestarle? Tocá el botón y hablá.",
     "respuesta_mandada": "Listo, se lo mandé.",
-    "agregar_algo": "¿Terminaste? Si querés decir algo más, tocá el botón. Si no, lo mando así.",
     "respuesta_pendiente": "Ahora no hay internet, pero quedó guardado. Lo mando solo apenas vuelva.",
     "pendiente_mandado": "Ya volvió internet y mandé tu mensaje.",
     "te_escucho": "Dale, te escucho.",

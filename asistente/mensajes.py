@@ -15,7 +15,6 @@ import hashlib
 import json
 import tempfile
 import time
-import wave
 from pathlib import Path
 
 import alerta
@@ -33,8 +32,6 @@ LARGO_MAX = 600                                   # caracteres: un mensaje más 
 VIEJO = 10                                        # minutos: un mensaje más viejo no se dice
 ESPERA_RESPUESTA = 15                             # segundos para tocar el botón y contestar
 PAUSA_RESPUESTA = 6                               # segundos callada que dan su respuesta por terminada
-ESPERA_AGREGAR = 6                                # después de "¿terminaste?", para tocar y seguir
-PARTES_MAX = 4                                    # veces que puede agregar algo a una respuesta
 REINTENTOS_ENTREGA = 3                            # veces que se prueba decirle un mensaje
 
 
@@ -288,7 +285,7 @@ class Mensajes:
             return
         with tempfile.TemporaryDirectory() as tmp:
             wav, ogg = Path(tmp) / "respuesta.wav", Path(tmp) / "respuesta.ogg"
-            if not await self._grabar_respuesta(Path(tmp), wav):
+            if not await self._grabar_respuesta(wav):
                 print("  (no la escuché hablar)", flush=True)
                 await alerta.decir("respuesta_sin_voz")
                 return
@@ -300,44 +297,18 @@ class Mensajes:
         await alerta.decir("respuesta_mandada" if salio else "respuesta_pendiente")
         print(f"🎤 {_ella()} le contestó a {m['de']}" + ("" if salio else " (guardada: sin conexión)"), flush=True)
 
-    async def _grabar_respuesta(self, carpeta, wav):
+    async def _grabar_respuesta(self, wav):
         """Graba su respuesta. Ella hace pausas largas: se corta recién con
-        PAUSA_RESPUESTA segundos callada (o con un toque), y antes de mandar le
-        pregunta "¿Terminaste?": si toca, graba otra parte y la suma al final."""
-        partes = []
-        for n in range(PARTES_MAX):
-            parte = carpeta / f"parte{n}.wav"
-            self._fin_grabacion = asyncio.Event()
-            luz("escuchando")
-            print("  🎤 grabando la respuesta…", flush=True)
-            try:
-                hablo = await alerta.grabar_hasta_silencio(parte, silencio=PAUSA_RESPUESTA,
-                                                           terminar=self._fin_grabacion)
-            finally:
-                self._fin_grabacion = None
-            if hablo:
-                partes.append(parte)
-            if not partes or self._cancelado or n == PARTES_MAX - 1:
-                break
-            luz("mensaje")
-            self._toque, self.esperando_toque = asyncio.Event(), True
-            await alerta.decir("agregar_algo")
-            try:
-                await asyncio.wait_for(self._toque.wait(), timeout=ESPERA_AGREGAR)
-            except asyncio.TimeoutError:
-                break   # no tocó: terminó
-            finally:
-                self._toque, self.esperando_toque = None, False
-            await alerta.decir("te_escucho")
-        if not partes:
-            return False
-        with wave.open(str(wav), "wb") as salida:   # las partes, una atrás de la otra
-            for i, parte in enumerate(partes):
-                with wave.open(str(parte)) as entrada:
-                    if i == 0:
-                        salida.setparams(entrada.getparams())
-                    salida.writeframes(entrada.readframes(entrada.getnframes()))
-        return True
+        PAUSA_RESPUESTA segundos callada, o con un toque. Se manda sola, sin
+        preguntarle nada (cada paso de más le complica usarlo)."""
+        self._fin_grabacion = asyncio.Event()
+        luz("escuchando")
+        print("  🎤 grabando la respuesta…", flush=True)
+        try:
+            return await alerta.grabar_hasta_silencio(wav, silencio=PAUSA_RESPUESTA,
+                                                      terminar=self._fin_grabacion)
+        finally:
+            self._fin_grabacion = None
 
     async def _entregar(self, m):
         # Lo lento (que Gemini prepare la voz del mensaje, o bajar el audio) arranca
